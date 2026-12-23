@@ -138,6 +138,9 @@ def test_safe_t_follow_does_not_compound_during_repeated_deceleration():
   planner.myTFollowFactor = 1.2
   planner._tf_decel_extra = 0.0
   planner._tf_applied = 0.72
+  planner._tf_decel_base = 0.72
+  planner._tf_mode_factor = None
+  planner._tf_base_last = 0.72
   planner.t_follow_last = 0.72
 
   values = [
@@ -160,6 +163,9 @@ def _speed_tf_planner(lead_accel_response: int, applied_t_follow: float) -> Carr
   planner.myTFollowFactor = 1.2
   planner._tf_decel_extra = 0.0
   planner._tf_applied = applied_t_follow
+  planner._tf_decel_base = applied_t_follow
+  planner._tf_mode_factor = None
+  planner._tf_base_last = applied_t_follow
   planner.t_follow_last = applied_t_follow
   return planner
 
@@ -215,7 +221,7 @@ def test_equal_tf_can_use_different_responses_and_zero_is_an_override():
   assert get_lead_response_for_gap(2, overrides, 3) == 2
 
 
-@pytest.mark.parametrize('mode,ceiling', [(DrivingMode.Eco, 2), (DrivingMode.Safe, 3),
+@pytest.mark.parametrize('mode,ceiling', [(DrivingMode.Eco, 2), (DrivingMode.Safe, 5),
                                         (DrivingMode.Normal, 5), (DrivingMode.High, 5)])
 def test_actual_update_resolves_response_after_refresh_on_every_gap_change(mode, ceiling):
   import ast
@@ -225,8 +231,14 @@ def test_actual_update_resolves_response_after_refresh_on_every_gap_change(mode,
   tree = ast.parse(source.read_text(encoding='utf-8'))
   planner_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'CarrotPlanner')
   update = next(n for n in planner_class.body if isinstance(n, ast.FunctionDef) and n.name == 'update')
-  # Run the production refresh/selection prefix without hardware or navigation.
-  update.body = update.body[:3]
+  # Select the actual refresh/selection statements even when earlier signal
+  # admission logic is added to the production method.
+  start = next(i for i, node in enumerate(update.body)
+               if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+               and ast.unparse(node.value.func) == 'self._params_update')
+  end = next(i for i, node in enumerate(update.body)
+             if isinstance(node, ast.Assign) and any(ast.unparse(target) == 'self.leadAccelResponse' for target in node.targets))
+  update.body = update.body[start:end + 1]
   namespace = {'get_lead_response_for_gap': get_lead_response_for_gap, 'get_mode_lead_response': get_mode_lead_response}
   exec(compile(ast.Module(body=[update], type_ignores=[]), str(source), 'exec'), namespace)
   planner = SimpleNamespace(leadAccelResponseBase=0, leadAccelResponseTF=[5, 3, 0, -1], myDrivingMode=mode)
@@ -284,7 +296,7 @@ def test_safe_reentry_during_mode_release_does_not_compound_margin():
 
 
 @pytest.mark.parametrize('automatic,base_mode', [(1, DrivingMode.Normal), (2, DrivingMode.Eco)])
-def test_live_auto_selection_preserves_short_launch_and_manual_override(automatic, base_mode):
+def test_live_auto_selection_releases_accelerating_lead_and_preserves_manual_override(automatic, base_mode):
   from types import SimpleNamespace as NS
 
   class State(dict):
@@ -306,10 +318,10 @@ def test_live_auto_selection_preserves_short_launch_and_manual_override(automati
   sm['carState'].vEgo = 20 / 3.6
   lead = sm['radarState'].leadOne
   lead.dRel, lead.vLead, lead.vRel, lead.aLeadK = 35., 30 / 3.6, 10 / 3.6, 2.
-  for _ in range(60):
+  for _ in range(8):
     planner._update_driving_mode(sm)
   assert planner.myDrivingMode == DrivingMode.Safe
-  for _ in range(62):
+  for _ in range(4):
     planner._update_driving_mode(sm)
   assert planner.myDrivingMode == base_mode
   planner.myDrivingMode_disable_auto = True

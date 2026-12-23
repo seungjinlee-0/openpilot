@@ -1,6 +1,8 @@
+import { localVoice } from './local_voice.js';
 "use strict";
 
 import { handleWebAutoUpdateStatus, openWebSettingsDialog } from "./web_settings/controller.js";
+import { openAssistantDialog } from "./assistant.js";
 import {
   bindToolsDeviceInfoCopy,
   buildToolsDeviceInfoDialog,
@@ -62,6 +64,7 @@ let toolsNotificationJobs = [];
 let toolsNotificationRefreshPromise = null;
 let toolsLogAttentionTimer = null;
 let toolsMetaTickerRaf = 0;
+let toolsUpdateAgoTimer = null;
 
 function normalizeToolsOutText(s) {
   return String(s ?? "").replace(/\s+$/, "");
@@ -433,6 +436,53 @@ async function openToolsLanguageDialog() {
   }
 }
 
+function parseToolsMetaTimestamp(value) {
+  const raw = String(value || "").replace(/['"]/g, "").trim();
+  if (!raw) return NaN;
+
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    return raw.length >= 13 ? n : n * 1000;
+  }
+  const parts = raw.split(" ");
+  if (parts.length > 1 && /^\d{10,}$/.test(parts[0])) {
+    const n = Number(parts[0]);
+    if (Number.isFinite(n)) return n * 1000;
+  }
+  const ts = Date.parse(raw);
+  return Number.isFinite(ts) ? ts : NaN;
+}
+
+// Relative "last git pull" label for the tools header. The absolute timestamp
+// stays available through formatToolsMetaDateTime (tooltip / device info).
+function formatToolsMetaAgo(value) {
+  const ts = parseToolsMetaTimestamp(value);
+  if (!Number.isFinite(ts)) return "";
+  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (d > 0) return getUIText("update_ago_days", "{d}d {h}h ago", { d, h });
+  if (h > 0) return getUIText("update_ago_hours", "{h}h {m}m ago", { h, m });
+  if (m > 0) return getUIText("update_ago_minutes", "{m}m {s}s ago", { m, s });
+  if (s > 0) return getUIText("update_ago_seconds", "{s}s ago", { s });
+  return getUIText("update_ago_now", "just now");
+}
+
+function syncToolsUpdateAgo() {
+  const el = document.getElementById("toolsUpdateAgo");
+  if (!el) return;
+  const ago = formatToolsMetaAgo(toolsMetaLastValues?.GitPullTime);
+  el.textContent = ago ? `${getUIText("update_ago_label", "Updated")} ${ago}` : "";
+  el.hidden = !ago;
+}
+
+function ensureToolsUpdateAgoTicker() {
+  if (toolsUpdateAgoTimer) return;
+  toolsUpdateAgoTimer = window.setInterval(syncToolsUpdateAgo, 10000);
+}
+
 function renderToolsMeta() {
   const meta = document.getElementById("toolsMeta");
   if (!meta) return;
@@ -464,7 +514,25 @@ function renderToolsMeta() {
     const page = document.getElementById("pageTools");
     setToolsLogExpanded(!page?.classList.contains("tools-log-expanded"));
   });
+  // The last-update time keeps the left slot (the log-title spot) so it is
+  // always visible, even when the status text next to it has to truncate.
+  const agoEl = document.createElement("span");
+  agoEl.id = "toolsUpdateAgo";
+  agoEl.className = "tools-meta__update";
+  agoEl.title = formatToolsMetaDateTime(toolsMetaLastValues?.GitPullTime) || "";
+  meta.appendChild(agoEl);
+
   meta.appendChild(statusEl);
+  syncToolsUpdateAgo();
+  if (!meta.dataset.metaTapBound) {
+    meta.dataset.metaTapBound = "1";
+    meta.addEventListener("click", (event) => {
+      if (event.target !== meta) return;
+      const page = document.getElementById("pageTools");
+      setToolsLogExpanded(!page?.classList.contains("tools-log-expanded"));
+    });
+  }
+  ensureToolsUpdateAgoTicker();
   requestToolsMetaTickerSync();
 }
 
@@ -1051,6 +1119,7 @@ function initToolsPage() {
   initToolsGroups();
   initToolsLogPanel();
   globalThis.CarrotEgpuModel?.init?.();
+  globalThis.CarrotBluetooth?.init?.();
 
   bindOnce("btnToolsCarSelect", () => {
     if (typeof window.openCarPickerFlow === "function") window.openCarPickerFlow();
@@ -1064,6 +1133,7 @@ function initToolsPage() {
   bindOnce("btnToolsWebSettings", () => {
     if (typeof openWebSettingsDialog === "function") openWebSettingsDialog();
   });
+  bindOnce("btnToolsAssistant", openAssistantDialog);
 
   bindOnce("btnDeviceInfo", async () => {
     let values = toolsMetaLastValues || {};
@@ -1329,6 +1399,32 @@ function initToolsPage() {
     }
   });
 
+  bindOnce("btnSteeringSummary", async () => {
+    const title = getUIText("steering_summary", "Steering summary");
+    if (!await appConfirm(getUIText("steering_save", "Save counts and error totals to this browser? No upload."), { title })) return;
+    try {
+      const response = await fetch("/api/steering_summary", {
+        method: "POST", mode: "same-origin", cache: "no-store", redirect: "error",
+        headers: { "X-Carrot-Study": "download" },
+      });
+      if (!response.ok) {
+        const key = { 403: "steering_permission", 404: "steering_empty", 409: "steering_offroad" }[response.status];
+        return appAlert(getUIText(key || "steering_failed", "Summary unavailable"), { title });
+      }
+      const data = await response.json();
+      const file = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(file);
+      link.download = "carrot-steering.json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    } catch {
+      appAlert(getUIText("steering_failed", "Summary unavailable"), { title });
+    }
+  });
+
   bindOnce("btnBackupSettings", async () => {
     try {
       const j = await runTool("backup_settings");
@@ -1411,7 +1507,7 @@ function initToolsPage() {
     if (!SETTINGS || !SETTINGS.items_by_group) {
       return { text: "", count: 0 };
     }
-    const allNames = getAllSettingNames(SETTINGS);
+    const allNames = getAllSettingNames(SETTINGS).filter((name) => name !== "CarrotResearchMode");
     const values = await bulkGet(allNames);
     const orderedValues = {};
     allNames.forEach((name) => {
@@ -1514,6 +1610,7 @@ const CarrotToolsRuntime = Object.freeze({
 });
 
 Object.assign(globalThis, {
+  CarrotLocalVoice: localVoice,
   CarrotToolsRuntime,
   initToolsPage,
   refreshGitPullStatus,

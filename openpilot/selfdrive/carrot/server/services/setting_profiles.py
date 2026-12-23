@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from ..config import CARROT_SETTING_PROFILES_PATH
 from .params import (
+  BACKUP_EXCLUDED_PARAMS,
   get_param_values,
   preview_param_restore_values,
   restore_param_values_validated,
@@ -89,7 +90,11 @@ def _clean_values(values: Any) -> Dict[str, Any]:
   if not isinstance(values, dict):
     return {}
   _, _, by_name, _ = get_settings_cached()
-  allowed = set(by_name.keys())
+  allowed = {
+    name
+    for name, meta in by_name.items()
+    if name not in BACKUP_EXCLUDED_PARAMS and not meta.get("search_only", False)
+  }
   return {
     str(key): value
     for key, value in values.items()
@@ -102,6 +107,7 @@ def _setting_defaults() -> Dict[str, Any]:
   return {
     name: meta.get("default", 0)
     for name, meta in by_name.items()
+    if name not in BACKUP_EXCLUDED_PARAMS and not meta.get("search_only", False)
   }
 
 

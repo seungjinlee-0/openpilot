@@ -1,5 +1,6 @@
 "use strict";
 
+import { dashcamDownloadLabel } from "./dashcam_download.js";
 import { createDashcamPlayerSession } from "./dashcam_player_session.js";
 import {
   createLogsPlayerDialog,
@@ -19,6 +20,7 @@ import {
   markDashcamScrollBusy,
   maybeLoadMoreDashcamRoutes,
   openDashcamPlayer,
+  openSelectedDashcamDownload,
   renderDashcamRoute,
   renderDashcamRoutes,
   resumeDashcamUploadJobIfNeeded,
@@ -42,6 +44,7 @@ import {
   screenrecordApiPath,
   screenrecordShouldLoadMore,
   screenrecordState,
+  showScreenrecordMenu,
 } from "./screenrecord.js";
 
 // Logs page — shared infra used by both the Dashcam and Screen Recording tabs.
@@ -121,6 +124,7 @@ function syncLogsMenu() {
 function logsMenuChoices() {
   const sort = typeof dashcamSortDirection === "function" ? dashcamSortDirection() : "asc";
   return [
+    { label: dashcamDownloadLabel(), value: "download_dashcam" },
     { heading: getUIText("logs_sort", "Sort") },
     {
       label: getUIText("sort_ascending", "Sort: ascending"),
@@ -144,6 +148,7 @@ async function runLogsMenuAction(selected) {
   const [action, argument] = String(selected || "").split(":");
   if (action === LOGS_MENU_SORT) await setDashcamSort(argument === "desc" ? "desc" : "asc");
   else if (action === LOGS_MENU_UPLOAD) await uploadRecentDashcamSegments(Number(argument) || 0);
+  else if (action === "download_dashcam") await openSelectedDashcamDownload();
 }
 
 async function openLogsMenu() {
@@ -930,6 +935,8 @@ function bindLogsPage() {
       if (actionEl.dataset.action === "download-screenrecord") {
         const id = actionEl.dataset.id || "";
         if (id) window.open(screenrecordApiPath("download", id), "_blank", "noopener");
+      } else if (actionEl.dataset.action === "screenrecord-menu") {
+        showScreenrecordMenu(actionEl.dataset.id || "", actionEl.dataset.name || "").catch(() => {});
       } else if (actionEl.dataset.action === "play-screenrecord") {
         openScreenrecordPlayer(actionEl.dataset.id || "", actionEl.dataset.name || "");
       }

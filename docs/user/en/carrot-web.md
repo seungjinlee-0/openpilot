@@ -1,5 +1,7 @@
 # Carrot Web User Guide
 
+For Android device discovery and the ChatGPT voice setting assistant, see the [CarrotAssist guide](carrot-assist.md). Live setting reads and changes require both local device permission and ChatGPT connection authorization.
+
 [한국어](../ko/carrot-web.md)
 
 Carrot Web is a local web interface for viewing and managing carrotpilot from a phone, tablet, or PC connected to the same network as the device. It provides driving status, settings, logs, updates, and diagnostic tools.
@@ -39,6 +41,8 @@ The Drive page displays live video and driving state. Its usual layout contains 
 
 ### Live video and HUD
 
+With `CarrotVisionEnabled` on, you can start the web camera view while the external HUD is enabled. Simultaneous video use may increase device load; if video stutters, stop the web camera view and compare.
+
 - Select `Start Drive Vision` to begin connecting to the camera stream.
 - The HUD may show vehicle speed, set speed, speed limit, following gap, lead vehicle, and driving alerts.
 - Enable or disable AR in `Tools > Web Settings`.
@@ -63,6 +67,10 @@ The following-distance bar and its 25 m label show the current dynamically adjus
 - split view, Area 1 full screen, or Area 2 full screen;
 - road video or another supported content type in each area; and
 - swapping the two areas.
+
+A fresh install starts with **Area 1 full screen** in both orientations: Area 1 is **Carrot Vision** and Area 2 is **Carrot Navi**, so the Drive page shows Carrot Vision full screen. Switching to Split divides landscape 70% / 30% and portrait 50% / 50%.
+
+**Default** restores both orientations to **Area 1 full screen** with Area 1 Carrot Vision and Area 2 Carrot Navi.
 
 Unavailable content reports waiting, recovering, unavailable, or unsupported. Changing the web layout does not change vehicle-control behavior.
 
@@ -102,12 +110,70 @@ See [Understanding Settings](settings.md) for ranges, units, and a safe tuning o
 Tools contains management actions that can immediately change device or repository state.
 Manage `ONNX Lane and BSD Detection` in **Settings → Driving → Steering → ONNX Lane & BSD**, not through a Tools shortcut.
 
+### Jetson connection, IP and temperature
+
+After Jetson integration, the **Tools → eGPU status card** in `carrot-wip` also
+shows a connected Jetson's IP, temperature and current connection/error state,
+even without a previous eGPU connection. Open Carrot Web using the comma IP;
+the Jetson IP displayed inside the card is its management address. Expired
+temperature/address readings are not presented as current values.
+
+A healthy idle installation using the internal model without Jetson is distinct
+from active inference losing its connection, a real error or excessive heat.
+Do not suppress real faults to clear a warning. The eGPU model compilation button
+is unavailable for a Jetson-only installation.
+
+Jetson runtimes with automatic power setup select the board's installed NVIDIA
+`MAXN_SUPER` profile at startup and configure its clocks. Power-mode selection
+is automatic. A missing-profile or firmware-clock-limit message on the status
+card calls for checking image and board boot-firmware compatibility. If the
+message requests a reboot, fully reboot Jetson while parked. Setup results and
+available profiles are also recorded in the route log.
+`Non-Super boot firmware` indicates that the board is running a regular-mode
+boot configuration. Check the Super boot configuration. GitPull on existing
+images updates power-mode selection. Initial model preparation also takes time
+to build the recipient's TensorRT engine.
+
+The `v0.6.0-super-auto-preview` checks the Orin Nano 8GB developer kit
+on SD startup. When needed, it stages the included NVIDIA 36.4.7 Super capsule
+and automatically reboots. The next boot verifies firmware status, Super identity
+and GPU clocks before model preparation. Keep power connected throughout the
+firmware update. The USB boot screen reports failures, and DATA retains installation progress.
+Boards unable to boot a JetPack 6.x SD require NVIDIA's prerequisite firmware
+upgrade. Physical firmware installation and boot remain unverified for this preview.
+See the [automatic firmware SD download and validation scope](https://github.com/ajouatom/openpilot/releases/tag/jetson-super-auto-sd-20261112).
+
+Download the installer ZIP from the release above, extract it fully, and run 01,
+then 02. Image preparation and the USB-C fix are automatic. Wi-Fi settings come from the connected
+comma, so changing its SSID/password does not require removing the SD card.
+The existing P-gear summary display remains intentional. See the guide's preview
+notice for physical validation limits of each installation path.
+
 ### Quick actions
 
 - `Car Select`: choose the vehicle maker and model.
+- For the 2026 electric Staria, select `Hyundai Staria EV 2026`. Its accelerator and gear decoding differs from `Hyundai Staria 2023`; an existing selection is not migrated automatically. Reboot after selecting it, then check gear/pedal indications and CAN errors while parked.
 - `Language`: change the Carrot Web language.
 - `Web Settings`: configure the Drive layout, video, HUD, AR, and other web-only display options.
 - `Info`: view and copy the device type, branch, commit, identifiers, and network information.
+
+### Bluetooth connections and the OBD2 dongle
+
+In **Tools → Bluetooth** (Bluetooth connections) choose a use for each device: a Bluetooth remote or the OBD2 dongle.
+
+- Plug a Bluetooth ELM327 dongle into the OBD port and close the phone app. The dongle accepts one device at a time.
+- Stationary with cruise off, scan and press `Use as OBD2 dongle`. A BLE dongle needs no pairing.
+  A dongle that asked your phone for a PIN uses `Use as OBD2 dongle (PIN pairing)`.
+- Choosing the dongle turns OBD logging on; there is no separate setting. `Not used` or `Delete` turns it off.
+- It connects only while driving. With the ignition off it releases the dongle so the phone app can connect again.
+- Values are logged as `obdData` and only displayed. They are never used for vehicle control.
+- C4 side column: on EVs pack voltage, power, BMS limit, battery temperature and the tires; on other cars the tires only.
+  While connected, the first tap names each value for 5 seconds.
+- The Carrot Web drive view tire badge prefers the dongle's values and falls back to the car's TPMS after 5 seconds without data.
+- **Tools → OBD diagnostics (beta)** only **reads**: live values, cell voltages, ECU data, OBD standard values, trouble codes
+  and module identification. It never clears trouble codes or sends write requests.
+
+The EV values were checked on an Ioniq 5 PE. Other cars read the OBD standard (Mode 01) only, not yet verified on a car.
 
 ### Git Commands
 
@@ -202,3 +268,36 @@ If only video is missing, check whether another browser owns the stream, whether
 - [Speed and Deceleration](speed-deceleration.md)
 - [Cruise and Following Gap](cruise-gap.md)
 - [Radar Tracks and Corner Radar](radar.md)
+
+### Driving model selection (`carrot-wip`)
+
+In Tools, open **Change model**. Internal and external choices save separately.
+Choose CD210 (default), Scarab or K-model Nav for use without external hardware or after a disconnect.
+Park and restart comma for an internal change. Scarab and K-model Nav compile on first use. If preparation fails, CD210 runs for that boot.
+The optional CD210 signal observer is unavailable on Scarab and K-model Nav.
+
+The shared eGPU and Jetson choices are N16 Nav (default), Flip Flop, Light speed, Light speed 2, Springbock and Springbock NOO v8.
+
+When either Springbock option is selected or in use, the model dialog displays [Parallax](cruise-gap.md) cautions. Expand the version line to review V4.2.13 camera processing and highway lane centering. The model can drift on highways and may fail to stop for pedestrians. The version shown comes from the software installed on comma.
+
+A USB connection alone does not guarantee a compatible Jetson runtime. The internal model stays in use if the profiles do not match. The new v8 runtime can serve standard Springbock + Parallax at the same version without running v8 route corrections. Switching from the standard runtime to v8 requires its dedicated files. Park, switch off the ignition, connect to the internet and update and restart both devices.
+
+**⚠ Caution · Springbock NOO v8** is experimental. It requires a Jetson Orin Nano Super with Carrot boot updates, L4T 36.4.7 and TensorRT 10.3.0. Navigation inputs may change steering. Road performance is unverified. Cancel the warning to keep your previous choice. An eGPU runs standard Springbock with this selection.
+
+Saving does not switch a running model. With ignition off and internet available, reboot
+both comma and Jetson to download, verify, and apply the choice. A new Jetson model also
+needs engine preparation. The eGPU downloads the official precompiled PKL without
+recompiling the driving model itself.
+
+`NOO supported` identifies models accepting route images and navigation inputs. Currently
+external N16 Nav, Springbock NOO v8 on Jetson and internal K-model Nav support these inputs. This label does not establish current
+route validity or driving performance. MD v3 has been retired from the list. Flip Flop uses
+the official ONNX replaced on 2026-10-24; its hash differs from the historical MD v3 ONNX.
+
+Choose a model in the dropdown to save it for the next reboot. The list is maintained by
+the developers; user hide, delete and restore controls are not available. Catalog updates
+arrive through Git Pull. Retired choices disappear from the list and their unused files
+are cleaned up automatically while offroad. A running retired model remains protected
+until the next boot selects the default and delivery switches the installed active model.
+Jetson cleanup waits for an offroad connection and preserves an ONNX used by any available
+model. Only the selected model is loaded into GPU memory.

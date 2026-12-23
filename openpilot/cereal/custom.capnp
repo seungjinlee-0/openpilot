@@ -45,6 +45,17 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	vehicleNaviSpeed @30 : Int32;
 	vehicleNaviSectionActive @31 : Bool;
 	vehicleNaviAvailable @32 : Bool;
+	positionFixMonoTime @33 : UInt64; # original fix receipt, never renewed by dead reckoning
+	positionMonoTime @34 : UInt64; # time of the fused/predicted position
+	positionSource @35 :Text;
+	positionHeadingValid @36 :Bool;
+	vehicleNaviCurveCurrentSpeed @37 : Float32; # distance-adjusted 0x094/0x4BA/0x098 curve candidate at current position, kph; 0 when unavailable
+	vehicleNaviCurveIsRamp @38 : Bool; # true when the active curve candidate comes from a 0x098 branch ramp
+	vehicleNaviJunctionType @39 : UInt8; # 0 none, 1 diverge/fork, 2 merge
+	vehicleNaviJunctionSide @40 : UInt8; # 0 unknown, 1 left, 2 right
+	vehicleNaviJunctionDistance @41 : Int32; # meters to junction (0 while inside taper zone)
+	externalRouteActive @42 : Bool; # connected Carrot TBT/route owner; excludes Waze speed-only input
+	vehicleNaviAtcActive @43 : Bool; # current ATC guidance comes from stock navigation
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
@@ -110,6 +121,7 @@ struct CarrotNaviState @0xaedffd8f31e7b55d {
 		guideLineColor @10 :Int16;
 		roadCategory @11 :Int16;
 		voiceCode @12 :Int16;
+		roadCategoryValid @13 :Bool; # explicit source field, not the default zero
 	}
 
 	struct Speed {
@@ -267,5 +279,75 @@ struct CustomReserved17 @0xa30662f84033036c {
 struct CustomReserved18 @0xc86a3d38d13eb3ef {
 }
 
-struct CustomReserved19 @0xa4f1eb3323f5f582 {
+# BLE ELM327 OBD dongle (selfdrive/carrot/obd/obdd.py, dongle picked on the Carrot Web Bluetooth page). Display/logging only, never read by controls.
+struct ObdTire {
+  pressurePsi @0 :Float32;
+  temperatureC @1 :Float32;
+}
+
+# One ELM327 response payload after the 62 xx xx echo, so old logs can be re-decoded when an offset is corrected.
+struct ObdRaw {
+  ecu @0 :UInt16;       # request header, e.g. 0x7A0
+  did @1 :UInt16;       # UDS 0x22 data identifier, e.g. 0xC00B; 0xF400 | pid = OBD Mode 01 PID from 0x7E0 (non-EV cars)
+  data @2 :Data;
+  monoTime @3 :UInt64;  # monotonic ns when the response arrived
+}
+
+struct ObdData @0xa4f1eb3323f5f582 {
+  state @0 :Text;            # off | waiting (car not identified yet) | radio | searching | connecting | polling | error:<why>
+  connected @1 :Bool;
+  tires @2 :List(ObdTire);   # FL, FR, RL, RR; empty until the first read
+  tiresMonoTime @3 :UInt64;  # monotonic ns of the last good 7A0 22C00B
+  # Unknown or unread values are NaN and lists are empty (cellVoltageMaxNo/MinNo: 0, cells count from 1).
+  socBms @4 :Float32;
+  socDisplay @5 :Float32;
+  soh @6 :Float32;
+  packVoltage @7 :Float32;   # V
+  packCurrent @8 :Float32;   # A, + discharge
+  packPower @9 :Float32;     # kW
+  battTempMax @10 :Float32;
+  battTempMin @11 :Float32;
+  battHeaterTemp @12 :Float32;
+  moduleTemps @13 :List(Float32);
+  availChargePower @14 :Float32;     # kW
+  availDischargePower @15 :Float32;  # kW
+  cellVoltageMax @16 :Float32;
+  cellVoltageMaxNo @17 :UInt8;
+  cellVoltageMin @18 :Float32;
+  cellVoltageMinNo @19 :UInt8;
+  cellVoltages @20 :List(Float32);
+  cumEnergyCharged @21 :Float32;     # kWh
+  cumEnergyDischarged @22 :Float32;  # kWh
+  cumChargeAh @23 :Float32;
+  cumDischargeAh @24 :Float32;
+  operatingHours @25 :Float32;
+  isolationKohm @26 :Float32;
+  auxBatteryVoltage @27 :Float32;
+  motorRpmFront @28 :Float32;
+  motorRpmRear @29 :Float32;
+  motorTorque @30 :Float32;          # Nm
+  dcLinkVoltage @31 :Float32;
+  inverterCapVoltage @32 :Float32;
+  mcuTemp @33 :Float32;
+  remainingEnergy @34 :Float32;      # kWh
+  indoorTemp @35 :Float32;
+  outdoorTemp @36 :Float32;
+  requestedChargeCurrent @37 :Float32;
+  raw @38 :List(ObdRaw);     # every response received since the previous message
+  # 7E4 220135/220136 per-module figure in %, as the owner's logger (det_m01..32): 100.0 = new, lower = more worn.
+  moduleDeterioration @39 :List(Float32);  # modules 1..32 (6 cells each); NaN for a half not read
+  deteriorationMax @40 :Float32;           # highest module % (least worn)
+  deteriorationMaxCellNo @41 :UInt8;       # 220105 byte 30 (Torque "Minimum Deterioration Cell No"); 0 unknown
+  deteriorationMin @42 :Float32;           # lowest module % (most worn)
+  deteriorationMinCellNo @43 :UInt8;       # 220105 byte 27 (Torque "Maximum Deterioration Cell No"); 0 unknown
+  # Read set by car (obdd profile_of, from CarParams): "ev" = Hyundai/Kia EV (fields above), "ice" = every other car
+  # (SAE J1979 Mode 01 from 0x7E0 below, plus tires/indoor/outdoor); "" before the first connect.
+  profile @44 :Text;
+  engineRpm @45 :Float32;             # rpm
+  coolantTemp @46 :Float32;           # degC
+  engineLoad @47 :Float32;            # % (calculated load)
+  intakeAirTemp @48 :Float32;         # degC
+  fuelLevel @49 :Float32;             # %
+  controlModuleVoltage @50 :Float32;  # V
+  ambientAirTemp @51 :Float32;        # degC
 }

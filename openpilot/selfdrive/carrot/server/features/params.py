@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import os
 
@@ -17,6 +18,7 @@ from ..services.param_changes import (
 )
 from ..services.params import (
   HAS_PARAMS,
+  INTERNAL_SESSION_PARAMS,
   ParamKeyType,
   build_params_qr_payload,
   clamp_numeric,
@@ -25,12 +27,45 @@ from ..services.params import (
   get_qr_dependency_status,
   parse_params_qr_payload,
   preview_param_restore_values,
+  read_param_backup_values,
   restore_param_values_validated,
   restore_param_values_from_backup,
   set_param_value,
 )
 from ..services.settings import get_settings_cached
 from .system import is_drive_engaged
+
+
+def _local_study_request(request):
+  try:
+    peer = ipaddress.ip_address(request.remote)
+    return (peer.is_private and not peer.is_unspecified and not request.headers.get('Forwarded') and
+            not request.headers.get('X-Forwarded-For') and request.headers.get('Origin') == f'{request.scheme}://{request.host}' and
+            request.headers.get('Sec-Fetch-Site', 'same-origin') == 'same-origin')
+  except (ValueError, TypeError):
+    return False
+
+
+async def api_steering_summary(request: web.Request) -> web.Response:
+  from openpilot.selfdrive.modeld.steering_research import ROOT, opted_in
+  from openpilot.selfdrive.modeld.steering_summary import export_summary
+
+  params = request.app.get('params')
+  if not _local_study_request(request) or request.headers.get('X-Carrot-Study') != 'download':
+    raise web.HTTPForbidden()
+  if not opted_in(params):
+    raise web.HTTPForbidden()
+  if not params.get_bool('IsOffroad') or params.get_bool('IsOnroad') or is_drive_engaged(request):
+    raise web.HTTPConflict()
+  try:
+    summary = await asyncio.to_thread(export_summary, ROOT)
+  except (OSError, ValueError, TypeError, RecursionError):
+    raise web.HTTPUnprocessableEntity() from None
+  if summary is None:
+    raise web.HTTPNotFound()
+  if not opted_in(params) or not params.get_bool('IsOffroad') or params.get_bool('IsOnroad'):
+    raise web.HTTPForbidden()
+  return web.json_response(summary, headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
 async def api_params_bulk(request: web.Request) -> web.Response:
@@ -79,8 +114,14 @@ async def api_param_set(request: web.Request) -> web.Response:
   value = body.get("value")
   source = body.get("source")
 
+  if name == 'CarrotResearchMode' and value not in (0, '0', False):
+    if source != 'web_ui' or not _local_study_request(request) or value not in (1, '1', True):
+      raise web.HTTPForbidden()
+
   if not name:
     return web.json_response({"ok": False, "error": "missing name"}, status=400)
+  if name in INTERNAL_SESSION_PARAMS:
+    return web.json_response({"ok": False, "error": "driver monitoring is controlled by the vehicle CANCEL gesture"}, status=403)
 
   # clamp using settings if numeric
   p = None
@@ -198,10 +239,19 @@ async def handle_download_params_backup(request: web.Request) -> web.Response:
   if not os.path.exists(path):
     return web.json_response({"ok": False, "error": "file not found"}, status=404)
 
-  return web.FileResponse(
-    path,
-    headers={"Content-Disposition": "attachment; filename=params_backup.json"},
-  )
+  try:
+    values = await asyncio.to_thread(read_param_backup_values, path)
+    return web.json_response(
+      values,
+      headers={
+        "Content-Disposition": "attachment; filename=params_backup.json",
+        "Cache-Control": "no-store",
+      },
+    )
+  except FileNotFoundError:
+    return web.json_response({"ok": False, "error": "file not found"}, status=404)
+  except Exception as e:
+    return web.json_response({"ok": False, "error": str(e)}, status=500)
 
 
 async def api_params_restore(request: web.Request) -> web.Response:
@@ -295,6 +345,7 @@ async def api_params_restore_json(request: web.Request) -> web.Response:
 
 
 def register(app: web.Application) -> None:
+  app.router.add_post("/api/steering_summary", api_steering_summary)
   app.router.add_get("/api/params_bulk", api_params_bulk)
   app.router.add_post("/api/param_set", api_param_set)
   app.router.add_get("/api/param_changes", api_param_changes)

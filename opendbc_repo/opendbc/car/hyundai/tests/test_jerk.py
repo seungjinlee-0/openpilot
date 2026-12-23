@@ -74,6 +74,22 @@ def build_jerk_controller():
   return controller
 
 
+@pytest.mark.parametrize('activation', [-3, -2, -1, 0, 1])
+def test_cancel_request_never_becomes_stock_cruise_resume(activation):
+  controller = CarController.__new__(CarController)
+  controller.activateCruise = 0
+  controller.prev_clu_speed = 72
+  controller.button_spam1 = controller.button_spam2 = 8
+  controller.frame = 100
+  controller.last_button_frame = controller.button_wait = controller.button_spamming_count = 0
+  CC = SimpleNamespace(enabled=False, hudControl=SimpleNamespace(setSpeed=20, leadVisible=True))
+  CS = SimpleNamespace(is_metric=True, cruise_buttons=[0], out=SimpleNamespace(
+    brakePressed=False, gasPressed=False, brakeHoldActive=False, parkingBrake=False,
+    vEgo=20, activateCruise=activation, cruiseState=SimpleNamespace(speed=20)))
+  assert controller.make_spam_button(CC, CS) == (1 if activation > 0 else 0)
+  assert controller.activateCruise == int(activation > 0)
+
+
 @pytest.mark.parametrize(
   "accel",
   [
@@ -179,6 +195,25 @@ def test_camera_scc_accel_value_keeps_ramping_from_previous_value():
   assert second_value == pytest.approx(-0.2)
 
 
+@pytest.mark.parametrize(("paddle", "hold_frames", "acc_mode"), [(0, 0, 1), (1, 30, 0), (0, 12, 0)])
+def test_held_paddle_keeps_scc_off_through_its_signal_dropouts(paddle, hold_frames, acc_mode):
+  class FakePacker:
+    @staticmethod
+    def make_can_msg(name, bus, values):
+      return name, bus, values.copy()
+
+  CS = SimpleNamespace(
+    scc_control={"ACC_ObjRelSpd": 0.0, "InfoDisplay": 0}, softHoldActive=0,
+    paddle_button_prev=paddle, paddle_hold_frames=hold_frames,
+    out=SimpleNamespace(aEgo=0.0, vEgo=0.0, brakeHoldActive=False, parkingBrake=False,
+                        cruiseState=SimpleNamespace(available=True)),
+  )
+  msg, _ = create_acc_control_scc2(FakePacker(), SimpleNamespace(ECAN=0), True, 0.0, 0.0, False, False, 30.0,
+                                   SimpleNamespace(leadDistanceBars=2, leadVisible=False),
+                                   SimpleNamespace(carrot_cruise=0, jerk_u=1.0, jerk_l=5.0), CS)
+  assert msg[2]["ACCMode"] == acc_mode
+
+
 @pytest.mark.parametrize("camera_scc", [False, True])
 @pytest.mark.parametrize(("brake_hold_active", "parking_brake"), [(True, False), (False, True)])
 def test_canfd_hold_interlock_blocks_acc_control(camera_scc, brake_hold_active, parking_brake):
@@ -204,7 +239,7 @@ def test_canfd_hold_interlock_blocks_acc_control(camera_scc, brake_hold_active, 
     )
     assert accel_value == 0
   else:
-    msg = create_acc_control(
+    msg, _ = create_acc_control(
       FakePacker(), CAN, True, -0.5, 1.0, True, False, 30.0, hud_control, 1.0, 5.0, CS,
     )
 
@@ -239,7 +274,7 @@ def test_canfd_cruise_unavailable_blocks_soft_hold_acc_control(camera_scc):
     )
     assert accel_value == 0
   else:
-    msg = create_acc_control(
+    msg, _ = create_acc_control(
       FakePacker(), CAN, False, -0.5, 0.0, False, False, 30.0, hud_control, 1.0, 5.0, CS,
     )
 
@@ -253,7 +288,7 @@ def test_canfd_cruise_unavailable_blocks_soft_hold_acc_control(camera_scc):
 def test_canfd_tcs_braking_signals_remain_blocked_during_auto_hold(brake_hold_active):
   class FakePacker:
     @staticmethod
-    def make_can_msg(name, bus, values):
+    def make_can_msg(name, bus, values, *, rx_counter=None):
       return name, bus, values.copy()
 
   CAN = SimpleNamespace(CAM=2)
@@ -348,3 +383,17 @@ def test_classic_can_jerk_limits_are_unchanged():
 
   assert controller.jerk_u == pytest.approx(0.5)
   assert controller.jerk_l == pytest.approx(1.0)
+
+
+def test_carrot_cruise_fixed_decel_only_yields_to_active_parallax():
+  jerk = HyundaiJerk.__new__(HyundaiJerk)
+  jerk.params = SimpleNamespace(get_float=lambda key: 50.)
+  jerk.carrot_cruise_accel = 0.
+  cs = SimpleNamespace(out=SimpleNamespace(carrotCruise=1, vEgo=15., aEgo=0.), softHoldActive=0)
+  cc = SimpleNamespace(cruiseControl=SimpleNamespace(override=False), longActive=True,
+                       actuators=SimpleNamespace(parallaxActive=False))
+  for active, long_active, expected in [(False, True, 2), (True, True, 0), (True, False, 2), (False, True, 2)]:
+    cc.actuators.parallaxActive = active
+    cc.longActive = long_active
+    jerk.check_carrot_cruise(cc, cs, SimpleNamespace(atcDistance=0), False, .3, .3)
+    assert jerk.carrot_cruise == expected

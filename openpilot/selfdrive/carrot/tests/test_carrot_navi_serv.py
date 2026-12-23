@@ -3,6 +3,7 @@ import pytest
 from types import SimpleNamespace
 
 from openpilot.common.constants import CV
+from openpilot.selfdrive.carrot import carrot_serv
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
 
 
@@ -136,6 +137,79 @@ def _message():
 
 
 @pytest.mark.parametrize("disconnect", ("connected", "alive", "valid"))
+def test_share_navi_snapshot_until_disconnect(monkeypatch, disconnect):
+  serv = _serv()
+  sm = _SubMaster(_message())
+  parsed = []
+  parse = carrot_serv.parse_carrot_navi_control
+
+  def counted(data):
+    parsed.append(parse(data))
+    return parsed[-1]
+
+  monkeypatch.setattr(carrot_serv, "parse_carrot_navi_control", counted)
+  snapshot = serv.read_carrot_navi(sm)
+  assert serv._update_carrot_navi(sm, snapshot)
+  sm.updated["carrotNavi"] = False
+  serv.active_count = 1
+  assert serv.read_carrot_navi(sm) is snapshot
+  assert serv._update_carrot_navi(sm, snapshot)
+  assert serv.active_count == 80
+  assert parsed == [snapshot]
+
+  if disconnect == "connected":
+    sm.updated["carrotNavi"] = True
+    sm.data["connected"] = False
+  else:
+    getattr(sm, disconnect)["carrotNavi"] = False
+  disconnected = serv.read_carrot_navi(sm)
+  assert disconnected is None
+  assert not serv._update_carrot_navi(sm, disconnected)
+  assert serv.carrot_navi_control is None
+  assert len(parsed) == (2 if disconnect == "connected" else 1)
+
+  sm = _SubMaster(_message())
+  sm.data["speed"]["roadLimitKph"] = 50
+  assert serv._update_carrot_navi(sm, serv.read_carrot_navi(sm))
+  assert serv.nRoadLimitSpeed == 50
+
+
+def test_refresh_params_on_directory_change_and_periodically(monkeypatch):
+  serv = _serv()
+  serv._params_stamp = None
+  serv._params_refresh_at = 0.
+  serv.params = SimpleNamespace(get_param_path=lambda: "/params")
+  directory = SimpleNamespace(st_dev=1, st_ino=2, st_mtime_ns=3)
+  now = 1.
+  reads = []
+  serv.update_params = lambda: reads.append(now)
+  monkeypatch.setattr(carrot_serv, "os", SimpleNamespace(stat=lambda path: directory))
+  monkeypatch.setattr(carrot_serv, "time", SimpleNamespace(monotonic=lambda: now))
+  serv._refresh_params()
+  now = 1.05
+  serv._refresh_params()
+  assert reads == [1.]
+  directory.st_mtime_ns += 1
+  serv._refresh_params()
+  directory.st_ino += 1
+  now = 1.1
+  serv._refresh_params()
+  now = 1.6
+  serv._refresh_params()
+  assert reads == [1., 1.05, 1.1, 1.6]
+
+
+def test_refresh_params_without_directory(tmp_path):
+  serv = _serv()
+  serv.params = SimpleNamespace(get_param_path=lambda: str(tmp_path / "missing"))
+  reads = []
+  serv.update_params = lambda: reads.append(True)
+  serv._refresh_params()
+  serv._refresh_params()
+  assert len(reads) == 2
+
+
+@pytest.mark.parametrize("disconnect", ("connected", "alive", "valid"))
 def test_7714_connected_without_guidance_owns_navigation_until_disconnect(disconnect):
   serv = _serv()
   sm = _SubMaster({"schemaVersion": 1, "connected": True, "sessionId": "idle"})
@@ -264,7 +338,7 @@ def test_applies_7714_vehicle_route_traffic_and_secondary_sdi():
 
   first_gps_update = serv.last_update_gps_time_navi
   assert serv._update_carrot_navi(sm)
-  assert serv.last_update_gps_time_navi >= first_gps_update
+  assert serv.last_update_gps_time_navi == first_gps_update
   assert len(serv.params_memory.writes) == 2
 
   data["connected"] = False
@@ -273,6 +347,52 @@ def test_applies_7714_vehicle_route_traffic_and_secondary_sdi():
   assert serv.szPosRoadName == ""
   assert (serv.nGoPosDist, serv.nGoPosTime) == (0, 0)
   assert serv.params_memory.removed[-1] == "TrafficLight"
+
+
+@pytest.mark.parametrize("receipt_ns", (0, 9_800_000_000))
+def test_vehicle_heartbeat_does_not_restart_dead_reckoning(monkeypatch, receipt_ns):
+  from openpilot.selfdrive.carrot import carrot_serv
+
+  serv = _serv()
+  data = _message()
+  data["vehicle"] = {"meta": {**_meta(1), "receivedMonoTimeNanos": receipt_ns},
+                     "latitude": 37.5, "longitude": 127.1, "headingDeg": 0.0, "speedKph": 36.0}
+  sm = _SubMaster(data)
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 10.)
+  serv._update_carrot_navi(sm)
+  first_fix = serv.last_calculate_gps_time
+  assert first_fix == (9.8 if receipt_ns else 10.)
+
+  # At 10 m/s a repeated item must not rewind the extrapolation by five meters.
+  for now in (10.5, 11., 13.):
+    monkeypatch.setattr(carrot_serv.time, "monotonic", lambda now=now: now)
+    serv._update_carrot_navi(sm)
+    assert serv.last_calculate_gps_time == serv.last_update_gps_time_navi == first_fix
+    predicted, _ = serv.estimate_position(37.5, 127.1, 10., 0., now - serv.last_calculate_gps_time)
+    expected, _ = serv.estimate_position(37.5, 127.1, 10., 0., now - first_fix)
+    assert predicted == expected
+  assert 13. - serv.last_calculate_gps_time >= 3.  # heartbeats cannot grant map freshness
+
+  # A genuinely new fix can have identical coordinates (stationary/quantized).
+  data["vehicle"]["meta"] = {**_meta(2), "receivedMonoTimeNanos": 12_900_000_000}
+  serv._update_carrot_navi(sm)
+  assert serv.last_calculate_gps_time == 12.9
+  data["sessionId"] = "reconnected"
+  data["vehicle"]["meta"] = {**_meta(1), "receivedMonoTimeNanos": 12_950_000_000}
+  serv._update_carrot_navi(sm)
+  assert serv.last_calculate_gps_time == 12.95
+
+
+def test_future_vehicle_receipt_cannot_create_a_fix(monkeypatch):
+  from openpilot.selfdrive.carrot import carrot_serv
+
+  serv = _serv()
+  data = _message()
+  data["vehicle"] = {"meta": {**_meta(1), "receivedMonoTimeNanos": 11_000_000_000},
+                     "latitude": 37.5, "longitude": 127.1}
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: 10.)
+  serv._update_carrot_navi(_SubMaster(data))
+  assert serv.last_calculate_gps_time == 0.
 
 
 def test_legacy_7713_navigation_update_path_remains_operational():
@@ -398,10 +518,11 @@ def test_curve_selection_ignores_retired_model_speed(monkeypatch, mode, expected
   monkeypatch.setattr(serv, '_update_carrot_navi', lambda _sm: False)
   monkeypatch.setattr(serv, '_update_gps', lambda *_args: 0.)
   monkeypatch.setattr(serv, 'update_nav_instruction', lambda _sm: None)
-  monkeypatch.setattr(serv, 'update_auto_turn', lambda *_args: (250., 'none', 250., 0.))
+  monkeypatch.setattr(serv, 'update_auto_turn', lambda *_args, **_kwargs: (250., 'none', 250., 0.))
   monkeypatch.setattr(serv, '_vehicle_navigation_display', lambda _cs: (False, 0, False))
 
   class SubMaster(dict):
+    valid = {"carState": True}
     alive = {'carState': False, 'selfdriveState': False, 'navInstruction': False}
 
   sm = SubMaster(modelV2=SimpleNamespace(meta=SimpleNamespace(modelTurnSpeed=16.)))

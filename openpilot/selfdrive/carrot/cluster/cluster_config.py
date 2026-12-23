@@ -57,18 +57,10 @@ CLUSTER_BRIGHTNESS_PARAM = "ClusterHudBrightness"
 CLUSTER_ORIENTATION_PARAM = "ClusterHudOrientation"
 CLUSTER_ENCODER_PARAM = "ClusterHudEncoder"
 CLUSTER_HUD_MIRROR_PARAM = "ClusterHudMirror"
-CLUSTER_CORE_MODE_PARAM = "ClusterHudCoreMode"
-CLUSTER_PRIORITY_PARAM = "ClusterHudPriority"
 CLUSTER_THEME_PARAM = "ClusterHudTheme"
-CLUSTER_LIVE_FPS_PARAM = "ClusterHudLiveFps"
 CLUSTER_RADAR_INFO_PARAM = "ClusterHudRadarInfo"
 CLUSTER_RADAR_DISPLAY_PARAM = "ClusterHudRadarDisplay"
 CLUSTER_RADAR_SOURCE_COLOR_PARAM = "ClusterHudRadarSourceColor"
-CLUSTER_CORE_MODE_DEDICATED = 0
-CLUSTER_CORE_MODE_ALL = 1
-CLUSTER_PRIORITY_DEFAULT = 10
-CLUSTER_PRIORITY_MIN = 1
-CLUSTER_PRIORITY_MAX = 99
 CLUSTER_CAMERA_VIEW_MODE_DEFAULT = 0
 CLUSTER_CAMERA_VIEW_MODE_EGO_BOTTOM = 1
 CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA = 2
@@ -82,6 +74,7 @@ CLUSTER_WIDE_CAMERA_ZOOM_MAX = 1.55
 CLUSTER_PANEL_LAYOUT_DRIVING_LEFT = 0
 CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT = 1
 CLUSTER_PANEL_LAYOUT_PARAM = "ClusterHudPanelLayout"
+CLUSTER_SCREEN_MODE_MY_HUD = -2  # cluster_my_hud; below upstream's range, which grows upward
 CLUSTER_SCREEN_MODE_FULLSCREEN_3D = -1
 CLUSTER_SCREEN_MODE_DEFAULT = 0
 CLUSTER_SCREEN_MODE_DEBUG = 1
@@ -90,6 +83,7 @@ CLUSTER_SCREEN_MODE_DEBUG_GRAPH = 3
 CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT = 4
 CLUSTER_SCREEN_MODE_TRIP_REPORT = 5
 CLUSTER_SCREEN_MODE_NAVI = 6
+CLUSTER_SCREEN_MODE_NAV_MODEL = 7
 CLUSTER_SCREEN_MODE_PARAM = "ClusterHudScreenMode"
 CLUSTER_RADAR_INFO_NONE = 0
 CLUSTER_RADAR_INFO_VEHICLE_SPEED = 1
@@ -103,15 +97,6 @@ CLUSTER_RADAR_SOURCE_COLOR_BY_SOURCE = 1
 SHOW_PLOT_MODE_PARAM = "ShowPlotMode"
 AUTO_DARK_START_HOUR = 18
 AUTO_LIGHT_START_HOUR = 6
-CLUSTER_LIVE_FPS_BY_MODE = {
-    0: 0.0,
-    1: 10.0,
-    2: 20.0,
-    3: 30.0,
-    4: 40.0,
-    5: 50.0,
-    6: 60.0,
-}
 H264_AUTO_BITRATE_REFERENCE_FPS = 30
 H264_AUTO_BITRATE_REFERENCE_BPS = 7_000_000
 H264_AUTO_BITRATE_MIN_BPS = 1_000_000
@@ -202,20 +187,6 @@ def normalize_cluster_theme_mode(value: object) -> str:
     return "auto"
 
 
-def normalize_cluster_live_fps(value: object) -> float:
-    if isinstance(value, str):
-        normalized = value.strip()
-        try:
-            value = int(normalized)
-        except ValueError:
-            return 0.0
-    try:
-        mode = int(value)
-    except (TypeError, ValueError):
-        return 0.0
-    return CLUSTER_LIVE_FPS_BY_MODE.get(mode, 0.0)
-
-
 def resolved_usb_h264_bitrate(requested_bitrate: str, target_fps: float, h264_fps: int) -> str:
     text = requested_bitrate.strip()
     if text.lower() != "auto":
@@ -268,42 +239,6 @@ def normalize_cluster_encoder_mode(value: object) -> int:
     ):
         return mode
     return CLUSTER_ENCODER_AUTO
-
-
-def normalize_cluster_core_mode(value: object) -> int:
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in ("all", "all-cores", "all_cores"):
-            return CLUSTER_CORE_MODE_ALL
-        if normalized in ("dedicated", "default", "cluster", "1,2,3,4"):
-            return CLUSTER_CORE_MODE_DEDICATED
-        try:
-            value = int(normalized)
-        except ValueError:
-            return CLUSTER_CORE_MODE_DEDICATED
-    try:
-        mode = int(value)
-    except (TypeError, ValueError):
-        return CLUSTER_CORE_MODE_DEDICATED
-    if mode == CLUSTER_CORE_MODE_ALL:
-        return CLUSTER_CORE_MODE_ALL
-    return CLUSTER_CORE_MODE_DEDICATED
-
-
-def normalize_cluster_priority(value: object) -> int:
-    if isinstance(value, str):
-        normalized = value.strip()
-        try:
-            value = int(normalized)
-        except ValueError:
-            return CLUSTER_PRIORITY_DEFAULT
-    try:
-        priority = int(value)
-    except (TypeError, ValueError):
-        return CLUSTER_PRIORITY_DEFAULT
-    if priority < CLUSTER_PRIORITY_MIN:
-        return CLUSTER_PRIORITY_DEFAULT
-    return min(CLUSTER_PRIORITY_MAX, priority)
 
 
 def normalize_cluster_camera_view_mode(value: object) -> int:
@@ -434,6 +369,7 @@ def normalize_cluster_screen_mode(value: object) -> int:
     if isinstance(value, str):
         normalized = value.strip().lower()
         aliases = {
+            "my-hud": CLUSTER_SCREEN_MODE_MY_HUD,
             "3d-fullscreen": CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
             "3d_fullscreen": CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
             "fullscreen-3d": CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
@@ -459,7 +395,7 @@ def normalize_cluster_screen_mode(value: object) -> int:
             "driving_report": CLUSTER_SCREEN_MODE_TRIP_REPORT,
             "navi": CLUSTER_SCREEN_MODE_NAVI,
             "navigation": CLUSTER_SCREEN_MODE_NAVI,
-            "my-hud": 7,  # cluster_my_hud.MY_HUD_SCREEN_MODE
+            "nav-model": CLUSTER_SCREEN_MODE_NAV_MODEL,
         }
         if normalized in aliases:
             return aliases[normalized]
@@ -472,6 +408,7 @@ def normalize_cluster_screen_mode(value: object) -> int:
     except (TypeError, ValueError):
         return CLUSTER_SCREEN_MODE_DEFAULT
     if mode in (
+        CLUSTER_SCREEN_MODE_MY_HUD,
         CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
         CLUSTER_SCREEN_MODE_DEFAULT,
         CLUSTER_SCREEN_MODE_DEBUG,
@@ -480,7 +417,7 @@ def normalize_cluster_screen_mode(value: object) -> int:
         CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT,
         CLUSTER_SCREEN_MODE_TRIP_REPORT,
         CLUSTER_SCREEN_MODE_NAVI,
-        7,  # cluster_my_hud.MY_HUD_SCREEN_MODE
+        CLUSTER_SCREEN_MODE_NAV_MODEL,
     ):
         return mode
     return CLUSTER_SCREEN_MODE_DEFAULT

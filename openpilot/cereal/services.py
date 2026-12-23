@@ -91,7 +91,6 @@ _services: dict[str, tuple] = {
   "navRoute": (True, 0.),
   "navRouteNavd": (True, 0.),
   "navThumbnail": (True, 0.),
-  "navModel": (True, 2., 4.),
   "mapRenderState": (True, 2., 1.),
   "qRoadEncodeIdx": (False, 20.),
   "userBookmark": (True, 0., 1),
@@ -108,6 +107,7 @@ _services: dict[str, tuple] = {
   "navInstructionCarrot": (True, 1., 10),
   "carrotNavi": (True, 2.),
   "carrotNaviMedia": (False, 20., None, QueueSize.BIG),
+  "obdData": (True, 1., 10),  # BLE OBD dongle (picked on the Carrot Web Bluetooth page); display/logging only
 
   # debug
   "uiDebug": (True, 0., 1),
@@ -119,7 +119,6 @@ _services: dict[str, tuple] = {
   "livestreamWideRoadEncodeData": (False, 20., None, QueueSize.MEDIUM),
   "livestreamRoadEncodeData": (False, 20., None, QueueSize.MEDIUM),
   "livestreamDriverEncodeData": (False, 20., None, QueueSize.MEDIUM),
-  "youtubeRoadEncodeData": (False, 20., None, QueueSize.BIG),
   "customReservedRawData0": (True, 0.),
   "customReservedRawData1": (True, 0.),
   "customReservedRawData2": (True, 0.),

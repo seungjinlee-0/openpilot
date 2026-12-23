@@ -8,6 +8,7 @@ from opendbc.car.hyundai.interface import ENABLE_BUTTONS as HYUNDAI_ENABLE_BUTTO
 from opendbc.car.hyundai.carstate import PREV_BUTTON_SAMPLES as HYUNDAI_PREV_BUTTON_SAMPLES
 
 from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL
 
 from openpilot.common.params import Params
 
@@ -15,6 +16,9 @@ ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
 EventName = log.OnroadEvent.EventName
 NetworkLocation = structs.CarParams.NetworkLocation
+TESLA_STANDSTILL_STEER_FAULT_DEBOUNCE_FRAMES = int(2.0 / DT_CTRL)
+PARK_SHUTDOWN_HOLD_FRAMES = int(1.0 / DT_CTRL)  # cancel held this long in P shuts the device down
+TESLA_STANDSTILL_STEER_FAULT_SPEED = 0.5
 
 
 # TODO: the goal is to abstract this file into the CarState struct and make events generic
@@ -44,6 +48,7 @@ class CarSpecificEvents:
     self.cruise_buttons: deque = deque([], maxlen=HYUNDAI_PREV_BUTTON_SAMPLES)
 
     self.do_shutdown = False
+    self.park_cancel_frames = -1  # >= 0 while a qualifying cancel press is held in P
     self.params = Params()
     self.frame = 0
     self.mute_door = False
@@ -51,6 +56,7 @@ class CarSpecificEvents:
     self.vCruise_prev = 250
     self.carrotCruise_prev = False
     self.tesla_lkas_button_prev = False
+    self.tesla_standstill_steer_fault_frames = 0
 
   def update_params(self):
     if self.frame % 100 == 0:
@@ -173,14 +179,13 @@ class CarSpecificEvents:
     else:
       events = self.create_common_events(CS, CS_prev)
 
-    # Tesla 3-finger infotainment press: toggle ExperimentalMode
+    # Tesla 3-finger infotainment press: toggle AlwaysLateral.
     if self.CP.brand == 'tesla':
-      lkas_pressed = any(b.type == ButtonType.lkas and b.pressed for b in CS.buttonEvents)
-      # Only allow toggling once the user has acknowledged the experimental mode warning (matches UI gate)
-      if lkas_pressed and not self.tesla_lkas_button_prev and self.params.get_bool("ExperimentalModeConfirmed"):
-        new_val = not self.params.get_bool("ExperimentalMode")
-        self.params.put_bool("ExperimentalMode", new_val)
-      self.tesla_lkas_button_prev = lkas_pressed
+      for button in CS.buttonEvents:
+        if button.type == ButtonType.lkas:
+          if button.pressed and not self.tesla_lkas_button_prev:
+            self.params.put_bool("AlwaysLateral", not self.params.get_bool("AlwaysLateral"))
+          self.tesla_lkas_button_prev = button.pressed
 
     if CC.enabled:
       if self.vCruise_prev == 0 and CS.vCruise > 0:
@@ -193,6 +198,7 @@ class CarSpecificEvents:
     self.vCruise_prev = CS.vCruise
 
     return events
+
 
   def create_common_events(self, CS: structs.CarState, CS_prev: car.CarState, extra_gears=None, pcm_enable=True,
                            allow_enable=True, allow_button_cancel=True):
@@ -242,6 +248,8 @@ class CarSpecificEvents:
       events.add(EventName.belowSteerSpeed)
     if CS.buttonEnable:
       events.add(EventName.buttonEnable)
+    if self.CP.pcmCruise and CS.activateCruise == BLUETOOTH_CANCEL and CS_prev.activateCruise != BLUETOOTH_CANCEL:
+      events.add(EventName.buttonCancel)
 
     # Handle cancel button presses
     for b in CS.buttonEvents:
@@ -249,26 +257,47 @@ class CarSpecificEvents:
       # TODO: only check the cancel button with openpilot longitudinal on all brands to match panda safety
       if b.type == ButtonType.cancel and (allow_button_cancel or not self.CP.pcmCruise):
         events.add(EventName.buttonCancel)
-        if CS.gearShifter == GearShifter.park and not self.do_shutdown:
-          self.do_shutdown = True
-          self.params.put_bool("DoShutdown", True)
+        self.park_cancel_frames = 0 if b.pressed else -1
+
+    # owner 12-13: in P, shut down only after the cancel button is held for 1 s (a brush used to shut the device down)
+    if self.park_cancel_frames >= 0 and CS.gearShifter == GearShifter.park:
+      self.park_cancel_frames += 1
+      if self.park_cancel_frames >= PARK_SHUTDOWN_HOLD_FRAMES and not self.do_shutdown:
+        self.do_shutdown = True
+        self.params.put_bool("DoShutdown", True)
+    elif CS.gearShifter != GearShifter.park:
+      self.park_cancel_frames = -1
 
     # Handle permanent and temporary steering faults
     self.steering_unpressed = 0 if CS.steeringPressed else self.steering_unpressed + 1
     if CS.steerFaultTemporary:
-      if CS.steeringPressed and (not CS_prev.steerFaultTemporary or self.no_steer_warning):
-        self.no_steer_warning = True
+      # Tesla EPS can briefly report an inhibited state while settling into a
+      # stop before standstill has latched. Require it to persist before alerting.
+      tesla_standstill_transient = (
+        self.CP.brand == 'tesla' and
+        (CS.standstill or CS.cruiseState.standstill or abs(CS.vEgo) < TESLA_STANDSTILL_STEER_FAULT_SPEED)
+      )
+      if tesla_standstill_transient:
+        self.tesla_standstill_steer_fault_frames += 1
       else:
-        self.no_steer_warning = False
+        self.tesla_standstill_steer_fault_frames = 0
 
-        # if the user overrode recently, show a less harsh alert
-        if self.silent_steer_warning > 0 or CS.standstill or self.steering_unpressed < int(1.5 / DT_CTRL):
-          self.silent_steer_warning += 1
-          if self.silent_steer_warning > 20:
-            events.add(EventName.steerTempUnavailableSilent)
+      if not (tesla_standstill_transient and
+              self.tesla_standstill_steer_fault_frames < TESLA_STANDSTILL_STEER_FAULT_DEBOUNCE_FRAMES):
+        if CS.steeringPressed and (not CS_prev.steerFaultTemporary or self.no_steer_warning):
+          self.no_steer_warning = True
         else:
-          events.add(EventName.steerTempUnavailable)
+          self.no_steer_warning = False
+
+          # if the user overrode recently, show a less harsh alert
+          if self.silent_steer_warning > 0 or CS.standstill or self.steering_unpressed < int(1.5 / DT_CTRL):
+            self.silent_steer_warning += 1
+            if self.silent_steer_warning > 20:
+              events.add(EventName.steerTempUnavailableSilent)
+          else:
+            events.add(EventName.steerTempUnavailable)
     else:
+      self.tesla_standstill_steer_fault_frames = 0
       self.no_steer_warning = False
       self.silent_steer_warning = 0
     if CS.steerFaultPermanent:

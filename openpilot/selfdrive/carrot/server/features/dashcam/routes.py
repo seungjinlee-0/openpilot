@@ -1,5 +1,4 @@
 import asyncio
-import mimetypes
 import os
 import threading
 import time
@@ -10,7 +9,7 @@ from aiohttp import web
 from openpilot.selfdrive.carrot.web_upload import check_web_upload_health, create_web_upload_session
 
 from ...config import DASHCAM_ROOT
-from . import upload, upload_jobs
+from . import downloads, upload, upload_jobs
 from .catalog import (
   build_routes,
   compute_segment_times,
@@ -81,11 +80,16 @@ def client_replay_source_description(segment: str) -> dict:
   }
 
 
-async def request_upload_segments(request: web.Request) -> list[str]:
+async def request_upload_segments(request: web.Request) -> tuple[list[str], bool]:
   try:
     body = await request.json()
   except Exception:
     body = {}
+  if not isinstance(body, dict):
+    raise web.HTTPBadRequest(text="invalid upload request")
+  include_all_files = body.get("includeAllFiles", False)
+  if not isinstance(include_all_files, bool):
+    raise web.HTTPBadRequest(text="includeAllFiles must be a boolean")
   segments = body.get("segments")
   if not isinstance(segments, list):
     one = body.get("segment")
@@ -98,7 +102,7 @@ async def request_upload_segments(request: web.Request) -> list[str]:
   )
   if incomplete:
     raise web.HTTPConflict(text=f"segment is still recording or incomplete: {incomplete[0]}")
-  return segments
+  return segments, include_all_files
 
 
 def _realdata_signature() -> tuple | None:
@@ -199,7 +203,7 @@ def normalized_sort(request: web.Request) -> str:
 
 
 def route_with_segment_page(entry: dict, segment_offset: int = 0, segment_limit: int = DASHCAM_SEGMENT_LIMIT_DEFAULT, sort: str = "asc") -> dict:
-  # NOTE: this stat()s the qcamera files for the page's segments (plus the route
+  # This stats source files for the page's segments (plus the route
   # head/tail for the time range), so it must run off the event loop — callers
   # invoke it inside asyncio.to_thread.
   segments_asc = list(entry.get("segmentFolders") or [])  # ascending by segment index
@@ -440,37 +444,22 @@ async def api_dashcam_replay_source_file(request: web.Request) -> web.StreamResp
   })
 
 
-async def api_dashcam_download(request: web.Request) -> web.StreamResponse:
-  segment = request.match_info.get("segment", "")
-  kind = (request.match_info.get("kind", "") or "").strip()
-  segment_path = segment_dir(segment)
-  allowed = {
-    "qcamera": ("qcamera.ts", "qcamera.mp4"),
-    "rlog": ("rlog.zst", "rlog.bz2", "rlog"),
-    "qlog": ("qlog.zst", "qlog.bz2", "qlog"),
-  }
-  for name in allowed.get(kind, ()):
-    path = os.path.join(segment_path, name)
-    if os.path.isfile(path):
-      mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-      return web.FileResponse(
-        path,
-        headers={
-          "Content-Type": mime,
-          "Content-Disposition": f'attachment; filename="{segment}--{name}"',
-        },
-      )
-  raise web.HTTPNotFound(text="artifact not found")
+async def api_dashcam_download_preview(request: web.Request) -> web.Response:
+  return await downloads.preview_range(request, cached_dashcam_routes)
+
+
+async def api_dashcam_download_range(request: web.Request) -> web.StreamResponse:
+  return await downloads.download_range(request, cached_dashcam_routes)
 
 
 async def api_dashcam_upload_summary(request: web.Request) -> web.Response:
   try:
-    segments = await request_upload_segments(request)
+    segments, include_all_files = await request_upload_segments(request)
 
     summaries = []
     for segment in segments:
       segment_path = segment_dir(segment)
-      files = await asyncio.to_thread(segment_file_summary, segment_path)
+      files = await asyncio.to_thread(segment_file_summary, segment_path, include_all_files)
       total_size = sum(int(item.get("size") or 0) for item in files)
       summaries.append({
         "segment": segment,
@@ -489,8 +478,8 @@ async def api_dashcam_upload_summary(request: web.Request) -> web.Response:
 
 async def api_dashcam_upload(request: web.Request) -> web.Response:
   try:
-    segments = await request_upload_segments(request)
-    return web.json_response(await upload_jobs.run_upload_segments(segments))
+    segments, include_all_files = await request_upload_segments(request)
+    return web.json_response(await upload_jobs.run_upload_segments(segments, include_all_files=include_all_files))
   except web.HTTPException as e:
     return web.json_response({"ok": False, "error": e.text or e.reason}, status=e.status)
   except Exception as e:
@@ -499,7 +488,7 @@ async def api_dashcam_upload(request: web.Request) -> web.Response:
 
 async def api_dashcam_upload_start(request: web.Request) -> web.Response:
   try:
-    segments = await request_upload_segments(request)
+    segments, include_all_files = await request_upload_segments(request)
     running = upload_jobs.running_job()
     if running:
       return web.json_response({
@@ -508,7 +497,7 @@ async def api_dashcam_upload_start(request: web.Request) -> web.Response:
         "job_id": running.get("id"),
         "job": upload_jobs.snapshot(running),
       }, status=409)
-    job = upload_jobs.create_job(segments)
+    job = upload_jobs.create_job(segments, include_all_files=include_all_files)
     upload_jobs.start_job(job)
     return web.json_response({"ok": True, "job_id": job["id"], "status": job["status"]})
   except web.HTTPException as e:
@@ -586,7 +575,9 @@ def register(app: web.Application) -> None:
   app.router.add_get("/api/dashcam/video/{segment}", api_dashcam_video)
   app.router.add_get("/api/dashcam/replay-source/{segment}", api_dashcam_replay_source)
   app.router.add_get("/api/dashcam/replay-source/{segment}/{kind}", api_dashcam_replay_source_file)
-  app.router.add_get("/api/dashcam/download/{segment}/{kind}", api_dashcam_download)
+  app.router.add_get("/api/dashcam/download/{segment}/{kind}", downloads.download_artifact)
+  app.router.add_get("/api/dashcam/download-preview", api_dashcam_download_preview, allow_head=False)
+  app.router.add_get("/api/dashcam/download-range", api_dashcam_download_range, allow_head=False)
   app.router.add_post("/api/dashcam/upload/summary", api_dashcam_upload_summary)
   app.router.add_post("/api/dashcam/upload/test", api_dashcam_upload_test)
   app.router.add_post("/api/dashcam/upload/start", api_dashcam_upload_start)

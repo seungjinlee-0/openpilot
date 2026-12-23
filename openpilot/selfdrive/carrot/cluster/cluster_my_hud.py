@@ -1,4 +1,4 @@
-"""Custom external HUD screen for a 2022 Kia K5 Hybrid (ClusterHudScreenMode 7, "my-hud").
+"""Custom external HUD screen for a 2022 Kia K5 Hybrid (ClusterHudScreenMode -2, "my-hud").
 
 Everything for this screen lives in this file so rebasing onto upstream carrot-wip only
 touches a handful of one-line hooks (screen-mode alias, one state field, render dispatch).
@@ -24,9 +24,9 @@ from typing import Any
 
 import pyray as rl
 
-from cluster_config import DESIGN_HEIGHT, DESIGN_WIDTH
+from cluster_config import CLUSTER_SCREEN_MODE_MY_HUD, DESIGN_HEIGHT, DESIGN_WIDTH
 
-MY_HUD_SCREEN_MODE = 7  # ClusterHudScreenMode value / --screen-mode my-hud
+MY_HUD_SCREEN_MODE = CLUSTER_SCREEN_MODE_MY_HUD  # --screen-mode my-hud
 DBC_NAME = "hyundai_kia_generic.dbc"
 CAN_BUS = 0
 CAN_SIGNALS: dict[int, tuple[str, ...]] = {
